@@ -1,7 +1,11 @@
 ---
-title: How to Audit the Database Schema Your Coding Agent Just Wrote
-excerpt: Your coding agent wrote the schema in seconds. Here is how to audit it for unindexed foreign keys, wrong column types and missing constraints — and get the DDL that fixes each one.
+title: "Database Schema Review Checklist: 23 Checks With SQL Fixes"
+excerpt: >-
+  A database schema review checklist of 23 checks: keys, foreign key indexes,
+  column types and constraints. Each has an SQL fix, and one command runs them
+  all.
 publishedDate: 2026-11-14
+updatedDate: 2026-11-29
 category: Databases
 tags:
   - Database
@@ -13,39 +17,77 @@ cover: ../../assets/images/posts/audit-ai-generated-database-schema.png
 coverAlt: >-
   Two database columns on a dark background, posts.user_id and users.id, joined
   by a red dashed arrow labelled "no foreign key enforces this".
+software:
+  name: schemascope
+  repository: https://github.com/NHTanvir/schemascope
+  description: >-
+    An open-source agent skill and Python scripts that audit a database schema
+    against 23 rules, print the DDL that fixes each finding, and draw the schema
+    as a Mermaid ER diagram.
+  language: Python
+  license: MIT
 draft: false
 ---
-Ask any coding agent for a database schema and you get one in about four seconds. It will have sensible table names, plausible columns and a comment above each one. It will look like something a careful person wrote. Then six months of rows land in it and you find out that nothing was enforcing the foreign keys, every `created_at` sorts alphabetically, and the totals stopped reconciling three releases ago.
+Reviewing a database schema means checking four things in every table: that keys and foreign keys are declared, that every foreign key is indexed, that each column has the right type, and that constraints enforce the rules the application assumes. The checklist below turns those into 23 checks, each with the SQL that fixes it.
 
-The schema is the one part of an application you cannot casually refactor. Code gets rewritten on a Tuesday afternoon; a column type that is wrong at ten million rows is a migration, a maintenance window and a conversation with someone about downtime. So it is worth auditing the thing properly before it carries data — and worth having that audit be something your agent can run itself, not a task you keep meaning to get to.
+I built [schemascope](https://github.com/NHTanvir/schemascope) to run this checklist on the schema a coding agent just wrote. On the seven-table blog schema in its repository it reports 50 findings, 6 of them critical, and the corrected version of the same schema reports none (checked against the repository on 29 November 2026).
 
-That is what I built [schemascope](https://github.com/NHTanvir/schemascope) for. Point it at a schema, get a ranked list of what is wrong, and get the exact DDL that fixes each finding. This post is how to use it.
+**Key takeaways**
 
-## Why AI-generated schemas pass review and fail in production
+- A database schema review covers keys, foreign key indexes, column types and constraints. schemascope checks them with 23 rules ranked critical, high, medium and low.
+- PostgreSQL does not index the referencing column of a foreign key, so a schema that declares foreign keys and no indexes scans the child table on every parent delete.
+- The example schema in the schemascope repository has 7 tables and 50 findings: 6 critical, 25 high, 7 medium and 12 low.
+- schemascope reads a `.sql` file, a `pg_dump` or `mysqldump` schema dump, a SQLite file or a `schema.prisma`, with Python 3.9+ and no dependencies.
+- The fix DDL it prints is written in PostgreSQL syntax and is a draft to review, not a migration to run unread.
 
-Generated schemas fail in a consistent, recognisable way, and it is not randomness — it is the shape of the training data. A model writing `CREATE TABLE` has seen a million tutorial schemas. Tutorial schemas declare columns. They rarely declare indexes, because the tutorial's three rows do not need one.
+## What should a database schema review checklist cover?
 
-So the defects cluster:
+A database schema review checklist should cover four groups: keys and relationships, indexes, column types, and constraints. These are the 23 checks schemascope runs, with the rule name it reports and the usual fix. Severity is the tool's ranking.
+
+| Severity | Check | Rule | Usual fix |
+|---|---|---|---|
+| Critical | Every table has a primary key | `no_primary_key` | Add an identity primary key |
+| Critical | Every column named like a reference (`user_id`, `uploaded_by`, `parent_id`) has a foreign key | `fk_without_constraint` | `ADD CONSTRAINT ... FOREIGN KEY` plus an index |
+| Critical | No `password`, `token` or `api_key` column holds the raw value | `plaintext_secret` | Store a hash; rename to `password_hash` |
+| High | Every foreign key has an index | `unindexed_fk` | `CREATE INDEX` on the key |
+| High | Every foreign key has an `ON DELETE` rule | `no_cascade_rule` | Choose `CASCADE`, `RESTRICT` or `SET NULL` |
+| High | Booleans are not stored as text | `boolean_as_text` | `boolean` |
+| High | Timestamps are not stored as text | `timestamp_as_text` | `timestamptz` |
+| High | Counts and quantities are not stored as text | `numeric_as_text` | `bigint` |
+| High | Money is not stored as a float | `money_as_float` | `numeric(12,2)` or integer cents |
+| High | `email`, `slug`, `username`, `sku` are unique | `missing_unique` | `ADD CONSTRAINT ... UNIQUE` |
+| High | Not every column is nullable (80% or more of non-key columns) | `nullable_everything` | `SET NOT NULL` where required |
+| Medium | `status`, `role`, `type` columns have a `CHECK` | `enum_as_free_text` | `CHECK (status IN (...))` |
+| Medium | JSON is not stored as text | `json_as_text` | `jsonb` |
+| Medium | PostgreSQL time columns carry a time zone | `timestamp_without_timezone` | `timestamptz` |
+| Medium | A join table cannot hold the same pair twice | `duplicate_rows_possible` | `UNIQUE` on the pair, or a composite primary key |
+| Medium | A foreign key has the same type as the key it references | `fk_type_mismatch` | Match the type |
+| Medium | Every table has `created_at` | `missing_timestamps` | Add `created_at` |
+| Medium | `email`, `slug`, `url` have a length bound (low on PostgreSQL) | `unbounded_text` | `varchar(n)` or a length `CHECK` |
+| Low | Tables with `created_at` also have `updated_at` | `no_updated_at` | Add `updated_at` |
+| Low | Column names use one case style | `inconsistent_naming` | Settle on `snake_case` |
+| Low | No column is a reserved word (`order`, `key`, `user`) | `reserved_word_column` | Rename the column |
+| Low | No index is a prefix of a wider index | `redundant_index` | Drop the narrower index |
+| Low | No table has more than 30 columns | `wide_table` | Split the table |
+
+Each rule is documented with its rationale in [`references/audit-rules.md`](https://github.com/NHTanvir/schemascope/blob/master/references/audit-rules.md).
+
+## What do AI coding agents get wrong in a database schema?
+
+Generated schemas fail in a consistent, recognisable way: they declare columns and leave out most of what enforces them. The defects cluster into four groups, and none of them fails a code review, because the schema looks fine until it holds data.
 
 - **Foreign keys that are implied but never declared.** The column is called `user_id`, it clearly points at `users`, and nothing in the database says so.
 - **Foreign keys that are declared but not indexed.** This is the single most common defect in generated schemas. Every join and every cascade check scans the whole table.
 - **Types chosen for how they read, not how they behave.** `REAL` for money, `TEXT` for timestamps, `TEXT` for counts — where `'10' < '9'` is true.
 - **Constraints left off entirely.** `email` with no unique index, `status` accepting any string anybody ever writes to it, every column nullable.
 
-None of this fails a code review. It all looks fine. It fails later, under data.
+The example schema in the repository, [`examples/blog-schema/before.sql`](https://github.com/NHTanvir/schemascope/tree/master/examples/blog-schema), is a seven-table blog schema of exactly the kind an agent produces. Its 50 findings include 4 undeclared foreign keys, 4 unindexed foreign keys, 6 timestamps stored as text and 4 identifier columns with no unique constraint. `after.sql` is the same data model with every finding addressed, and it audits to 0 findings.
 
-## What schemascope does
+## How do you run the checklist on your own schema?
 
-It is an [agent skill](https://github.com/NHTanvir/schemascope) — a `SKILL.md` plus three Python scripts — that does two things to a schema:
+Install schemascope, then run `audit.py` on whatever holds the schema: a SQL file, a schema-only dump, a SQLite file or a Prisma schema. It is an agent skill — a `SKILL.md` plus three Python scripts — and the scripts are plain Python 3.9+ with no dependencies and no database driver.
 
-1. **Audits it.** 24 rules, ranked critical through low, each finding explained in terms of what it will actually cost you, and each one carrying the DDL that fixes it. A finding without a fix is just a complaint.
-2. **Draws it.** A Mermaid ER diagram that GitHub renders natively, or one self-contained HTML file with the diagram and every finding in it.
-
-The scripts are plain Python 3.9+ with **no dependencies**, so there is nothing to install and no database driver to match to your stack. Nothing leaves your machine. It is MIT licensed.
-
-## Installing schemascope
-
-The fastest way is to let your agent do it. Paste this:
+The fastest install is to let your agent do it. Paste this:
 
 ```
 Install schemascope for me by reading
@@ -59,59 +101,28 @@ git clone https://github.com/NHTanvir/schemascope \
   ~/.claude/skills/schemascope
 ```
 
-Claude Code can add it as a plugin instead:
+Claude Code can add it as a plugin instead. Adding the marketplace does not install anything, so run both lines:
 
 ```
 /plugin marketplace add NHTanvir/schemascope
+/plugin install schemascope@schemascope
 ```
 
-It works anywhere a `SKILL.md` is read — Claude Code, Cursor, Codex, OpenClaw. Once it is installed, you do not invoke it by name. Asking your agent to "review this schema" or "draw me an ERD" is enough, and a well-behaved agent will run it on its own work right after it designs a schema.
+It works anywhere a `SKILL.md` is read — Claude Code, Cursor, Codex, OpenClaw. Once it is installed, asking your agent to "review this schema" or "draw me an ERD" is enough. From a terminal, there is one command:
 
-## Running your first schema audit
+| Source | Command |
+|---|---|
+| A plain SQL file | `python3 scripts/audit.py schema.sql` |
+| PostgreSQL | `pg_dump --schema-only mydb \| python3 scripts/audit.py -` |
+| MySQL or MariaDB | `mysqldump --no-data -u root mydb \| python3 scripts/audit.py -` |
+| SQLite | `python3 scripts/audit.py app.sqlite` |
+| Prisma | `python3 scripts/audit.py schema.prisma` |
 
-There is one command, and it takes whatever you have. No driver, no connection string, no config file.
+The `-` means stdin. A SQLite file must end in `.db`, `.sqlite` or `.sqlite3`. Using dumps rather than live connections is deliberate: there is no connection string, and the schema never leaves the machine you ran it on.
 
-### A plain SQL file
+## How do you read the schema audit report?
 
-```bash
-python3 scripts/audit.py schema.sql
-```
-
-### PostgreSQL
-
-Pipe a schema-only dump straight in. The `-` means stdin:
-
-```bash
-pg_dump --schema-only mydb | python3 scripts/audit.py -
-```
-
-### MySQL or MariaDB
-
-```bash
-mysqldump --no-data -u root mydb | python3 scripts/audit.py -
-```
-
-### SQLite
-
-Hand it the database file directly:
-
-```bash
-python3 scripts/audit.py app.sqlite
-```
-
-### Prisma
-
-`schema.prisma` is parsed natively, so an ORM project needs no export step:
-
-```bash
-python3 scripts/audit.py schema.prisma
-```
-
-Using dumps rather than live connections is deliberate. It means every stack is covered with nothing to install, and it means your schema never leaves the machine you ran it on.
-
-## Reading the report
-
-The default output is a severity histogram and then the findings, worst first:
+The default output of `audit.py` is a severity histogram and then the findings, worst first. This is the header for the repository's example:
 
 ```
   SCHEMA AUDIT   examples/blog-schema/before.sql
@@ -125,45 +136,23 @@ The default output is a severity histogram and then the findings, worst first:
   50 findings across 7 tables
 ```
 
-The ranking is the point. Fifty findings is paralysing as a flat list; six critical ones are an afternoon. Read down from the top and stop when the severity stops mattering to you.
+The ranking is the point. Fifty findings is paralysing as a flat list; six critical ones are an afternoon. If the header says `0 tables`, the input was not parsed, so the "No findings" line under it means nothing.
 
-Three other shapes are available when you want something other than a terminal:
+| Flag | Output |
+|---|---|
+| `--markdown` | A findings table and fixes, to paste into a PR comment |
+| `--sql` | Only the fix DDL, one statement per finding |
+| `--json` | The findings as JSON, for your own tooling |
+| `--no-fix` | The summary without the DDL |
+| `--strict` | Exit code 1 when there is a critical finding |
 
-```bash
-# paste into a PR comment
-python3 scripts/audit.py schema.sql --markdown
+## Which findings should you fix first?
 
-# just the migration, nothing else
-python3 scripts/audit.py schema.sql --sql
+Fix the critical and high findings that damage data or get slower as tables grow: undeclared foreign keys, unindexed foreign keys, money in a float, timestamps stored as text, and status columns with no `CHECK`. The fixes below are the ones schemascope prints, in PostgreSQL syntax.
 
-# for your own tooling
-python3 scripts/audit.py schema.sql --json
-```
+### 1. Foreign keys that were never declared
 
-## The five findings worth fixing first
-
-### 1. Unindexed foreign keys
-
-The most common defect in generated schemas, and the one that degrades quietly. The constraint is declared, so integrity is fine — but every join across it, and every delete on the parent that has to check children, scans the table.
-
-```sql
-CREATE INDEX idx_posts_user_id ON posts (user_id);
-```
-
-It stays fast in development because development has four hundred rows.
-
-### 2. Foreign keys that were never declared
-
-Worse than unindexed, because nothing is enforcing anything:
-
-```
-posts.user_id
-  user_id looks like a reference to users but no foreign key enforces it.
-  fk_without_constraint — The database will happily store an id that points
-  at nothing.
-```
-
-Orphans accumulate silently and deletes leave dangling references. The only thing protecting integrity is application code that every new caller has to remember to write.
+Nothing is enforcing anything, so orphans accumulate silently and deletes leave dangling references:
 
 ```sql
 ALTER TABLE posts ADD CONSTRAINT fk_posts_user_id
@@ -172,13 +161,21 @@ ALTER TABLE posts ADD CONSTRAINT fk_posts_user_id
 CREATE INDEX idx_posts_user_id ON posts (user_id);
 ```
 
-### 3. Money in a float
+### 2. Unindexed foreign keys
 
-`REAL` and `DOUBLE PRECISION` cannot represent `0.10` exactly. Store money in one and the errors compound through every sum until a report disagrees with the ledger and nobody can say when it started.
+The constraint is declared, so integrity is fine — but every join across it, and every delete on the parent that has to check children, scans the table. It stays fast in development because development has four hundred rows.
 
 ```sql
-ALTER TABLE orders
-  ALTER COLUMN total TYPE numeric(12,2) USING total::numeric(12,2);
+CREATE INDEX idx_comments_post_id ON comments (post_id);
+```
+
+### 3. Money in a float
+
+`REAL` and `DOUBLE PRECISION` cannot represent `0.10` exactly. The [PostgreSQL manual](https://www.postgresql.org/docs/current/datatype-numeric.html) calls both types inexact and says to use `numeric` for monetary amounts.
+
+```sql
+ALTER TABLE orders ALTER COLUMN total TYPE numeric(12,2);
+-- or store minor units as a bigint (cents) and format on the way out.
 ```
 
 ### 4. Timestamps stored as text
@@ -186,33 +183,28 @@ ALTER TABLE orders
 A date in a `TEXT` column sorts alphabetically, compares alphabetically, and cannot use a date index. It works perfectly until a format changes.
 
 ```sql
-ALTER TABLE posts
-  ALTER COLUMN created_at TYPE timestamptz USING created_at::timestamptz;
+ALTER TABLE posts ALTER COLUMN created_at TYPE timestamptz
+  USING created_at::timestamptz;
 ```
-
-The related rule, `timestamp_without_timezone`, catches the subtler version: a naive `timestamp` column that means a different instant depending on who wrote the row.
 
 ### 5. Status columns that accept anything
 
-`status TEXT` will hold `'published'`, `'Published'`, `'PUBLISHED'`, `'publsihed'` and an empty string, and you will discover the fourth one from a support ticket.
+`status TEXT` will hold `'published'`, `'Published'`, `'PUBLISHED'`, `'publsihed'` and an empty string. schemascope prints the constraint with the column's default and leaves the rest of the list to you:
 
 ```sql
-ALTER TABLE posts
-  ADD CONSTRAINT posts_status_check
-  CHECK (status IN ('draft', 'published', 'archived'));
+ALTER TABLE posts ADD CONSTRAINT chk_posts_status
+  CHECK (status IN ('draft', ...));  -- list the real states
 ```
 
-The other nineteen rules — unique constraints, cascade behaviour, JSON in text columns, type mismatches across foreign keys, missing `created_at`, unbounded text, reserved words, wide tables — are documented with their rationale in [`references/audit-rules.md`](https://github.com/NHTanvir/schemascope/blob/master/references/audit-rules.md).
+## How do you get an ER diagram from a SQL file?
 
-## Getting an ER diagram you can actually share
-
-The audit tells you what is wrong. The diagram tells everyone else what the shape is.
+Run `render.py` with `--mermaid` to turn a SQL file, dump, SQLite file or Prisma schema into a Mermaid ER diagram, which GitHub renders natively in any README, issue or PR description. Add `--no-columns` for relationships only:
 
 ```bash
-python3 scripts/render.py schema.sql --mermaid
+python3 scripts/render.py schema.sql --mermaid --no-columns
 ```
 
-That emits Mermaid, which GitHub renders natively in any README, issue or PR description — no image to regenerate, no build step, no diagram that drifts from the schema because someone moved a box by hand:
+This is the start of the output for the repository's `after.sql`:
 
 ```
 erDiagram
@@ -222,39 +214,48 @@ erDiagram
     comments |o--o{ comments : "parent_id"
 ```
 
+Without `--no-columns` every table is drawn with its columns, types and `PK`, `FK` and `UK` markers. Only declared foreign keys become lines: `before.sql` draws 4 relationships and `after.sql` draws 8, and the 4 missing lines are its 4 undeclared foreign keys.
+
 For something to send to a person rather than a repository:
 
 ```bash
 python3 scripts/render.py schema.sql --out=report.html
 ```
 
-One self-contained file — diagram, every finding, every fix, light and dark — that opens in a browser with nothing else installed.
+That writes one HTML file with the diagram, every finding and every fix, in light and dark. The diagram is drawn by Mermaid loaded from the jsDelivr CDN, so it needs a network connection to appear; the findings do not.
 
-## Failing CI on a bad schema
+## How do you fail a CI build on a bad schema?
 
-An audit you have to remember to run is an audit that stops happening in week three. `--strict` exits 1 when there are critical findings:
+Add `--strict` to the audit command: schemascope then exits with code 1 when there is at least one critical finding, and 0 otherwise. High, medium and low findings do not fail the build.
 
 ```bash
 python3 scripts/audit.py schema.sql --strict
 ```
 
-Drop that in a pipeline step and a migration that drops a foreign key, or adds a `REAL` column for a price, stops being something a reviewer has to catch by eye.
+Drop that in a pipeline step and a migration that drops a foreign key stops being something a reviewer has to catch by eye.
 
-## From 50 findings to zero
+## What does a schema audit get wrong?
 
-The repository ships the whole thing as a worked example. [`examples/blog-schema/before.sql`](https://github.com/NHTanvir/schemascope/tree/master/examples/blog-schema) is a seven-table blog schema of exactly the kind an agent produces — reasonable looking, 50 findings, six of them critical. `after.sql` is the same data model with every finding addressed, and it audits to **0 findings**.
+schemascope reads structure only, by column name and type, so it cannot see your queries, your data or your row counts, and some findings need a human decision. These are the limits I could confirm from the repository on 29 November 2026:
 
-The two files are worth reading side by side. The data model does not change. The tables, the columns and the relationships are identical. What changes is that the second one actually tells the database what it is looking at.
+- **The fix DDL is PostgreSQL syntax for every input**, including MySQL dumps, SQLite files and Prisma schemas. Translate it before you run it anywhere else.
+- **On a real `pg_dump`, `timestamp_without_timezone` misfires.** `pg_dump` writes `timestamptz` as `timestamp with time zone` and the parser keeps only `timestamp`, so the clean `after.sql`, loaded into PostgreSQL 19 and dumped, reports 14 false findings.
+- **On hand-written MySQL DDL, `unindexed_fk` can be wrong**, because InnoDB creates that index itself. Audit the `mysqldump` output instead, which shows the index.
+- **A finding is a judgement, not a fact.** `nullable_everything` on a staging table is fine, and `unbounded_text` on PostgreSQL is mostly stylistic.
 
 ## Questions people ask
+
+### Does PostgreSQL index foreign keys automatically?
+
+No. PostgreSQL indexes the referenced column, because it must be a primary key or unique, but not the referencing one. The [PostgreSQL 19 manual](https://www.postgresql.org/docs/current/ddl-constraints.html) says "the declaration of a foreign key constraint does not automatically create an index on the referencing columns", and that indexing them is often a good idea.
+
+### Does MySQL or SQLite index foreign keys automatically?
+
+MySQL does and SQLite does not. The MySQL 8.4 manual says an index on the foreign key columns "is created on the referencing table automatically if it does not exist". The [SQLite documentation](https://www.sqlite.org/foreignkeys.html) says indices "are not required for child key columns but they are almost always beneficial".
 
 ### Does schemascope need access to my database?
 
 No. It reads a dump, a schema file or a SQLite file. For Postgres and MySQL you pipe `pg_dump --schema-only` or `mysqldump --no-data` into it, so there is no connection string, no credentials and no driver. Nothing is sent anywhere.
-
-### Which databases does it support?
-
-PostgreSQL, MySQL and MariaDB via dumps, SQLite by reading the file, Prisma by parsing `schema.prisma`, and any raw `.sql` migration or schema file.
 
 ### Do I need an AI agent to use it?
 
@@ -262,7 +263,7 @@ No. It is distributed as an agent skill because that is where generated schemas 
 
 ### How is this different from SchemaSpy or drawDB?
 
-drawDB is a tool for drawing a diagram by hand. SchemaSpy needs Java and Graphviz and produces documentation rather than a prioritised review. Atlas does migrations. All of them are good at what they do; none is a single command that tells you what your agent just got wrong and hands you the migration.
+drawDB is a diagram editor: you draw or import a schema and edit it visually. SchemaSpy is a Java tool that connects to a running database and generates HTML documentation of it. Atlas manages schema migrations. schemascope does a different job: it reads a schema file or dump, ranks what is wrong with the design, and prints the DDL that fixes each finding.
 
 ### Will it rewrite my schema for me?
 
