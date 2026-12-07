@@ -1,0 +1,2 @@
+# Markdoc posts are not Roff man pages; stop GitHub misdetecting them
+*.mdoc linguist-language=Markdown
